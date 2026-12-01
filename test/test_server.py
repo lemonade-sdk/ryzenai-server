@@ -520,24 +520,33 @@ class RyzenAIServerTests(unittest.TestCase):
     @requires("tools")
     def test_10_tool_calls(self):
         """The model calls the provided tool with the requested argument."""
-        message = self.chat(
-            [
+        completion = self.client.chat.completions.create(
+            model="ryzenai",
+            messages=[
                 {
                     "role": "user",
                     "content": "Run the calculator_calculate tool with expression set to 1+1",
                 }
             ],
             tools=[CALCULATOR_TOOL],
+            temperature=0.0,
             max_tokens=100,
         )
+        choice = completion.choices[0]
+        message = choice.message
         self.assertTrue(
             message.tool_calls, f"Expected tool_calls; content was: {message.content!r}"
+        )
+        # finish_reason must be "tool_calls" — clients like AnythingLLM gate on this
+        # field and never read message.tool_calls when it is "stop".
+        self.assertEqual(
+            choice.finish_reason,
+            "tool_calls",
+            f"Expected finish_reason 'tool_calls', got {choice.finish_reason!r}",
         )
         call = message.tool_calls[0].function
         self.assertEqual(call.name, "calculator_calculate")
         args = json.loads(call.arguments)
-        # Llama uses "parameters" key internally but server normalises to the value dict;
-        # check the expression appears somewhere in the args values.
         self.assertIn(
             "1+1",
             list(args.values()),
