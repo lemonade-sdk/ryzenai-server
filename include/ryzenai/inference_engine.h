@@ -32,7 +32,8 @@ public:
     
     std::string complete(const std::string& prompt, const GenerationParams& params,
                          CompletionTimingData* out_timing = nullptr,
-                         const MediaInputs& media = {});
+                         const MediaInputs& media = {},
+                         size_t* out_prompt_tokens = nullptr);
 
     void streamComplete(const std::string& prompt,
                        const GenerationParams& params,

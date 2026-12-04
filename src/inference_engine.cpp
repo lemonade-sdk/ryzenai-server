@@ -545,7 +545,7 @@ InferenceEngine::Generation InferenceEngine::startGeneration(const std::string& 
     gen_params->SetSearchOption("repetition_penalty", params.repetition_penalty);
     gen_params->SetSearchOptionBool("do_sample", params.do_sample);
     // Pin seed only when greedy/deterministic so temperature>0 requests vary as expected.
-    if (!params.do_sample || params.temperature == 0.0f) {
+    if (!params.do_sample || params.temperature < 0.001f) {
         gen_params->SetSearchOption("random_seed", 1.0);
     }
 
@@ -559,7 +559,8 @@ InferenceEngine::Generation InferenceEngine::startGeneration(const std::string& 
 }
 
 std::string InferenceEngine::complete(const std::string& prompt, const GenerationParams& params,
-                                      CompletionTimingData* out_timing, const MediaInputs& media) {
+                                      CompletionTimingData* out_timing, const MediaInputs& media,
+                                      size_t* out_prompt_tokens) {
     std::lock_guard<std::mutex> lock(inference_mutex_);
 
     try {
@@ -569,6 +570,7 @@ std::string InferenceEngine::complete(const std::string& prompt, const Generatio
 
         auto gen = startGeneration(prompt, params, media);
         auto& generator = gen.generator;
+        if (out_prompt_tokens) *out_prompt_tokens = gen.prompt_tokens;
 
         int generated_token_count = 0;
         while (!generator->IsDone()) {

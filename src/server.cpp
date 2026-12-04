@@ -867,7 +867,9 @@ void RyzenAIServer::handleChatCompletions(const httplib::Request& req, httplib::
             );
             
             CompletionTimingData timing;
-            std::string output = inference_engine_->complete(prompt, params, &timing, media);
+            size_t actual_prompt_tokens = 0;
+            std::string output = inference_engine_->complete(prompt, params, &timing, media,
+                                                             media.empty() ? nullptr : &actual_prompt_tokens);
 
             // Parse reasoning content from output
             auto reasoning_result = parseReasoningContent(output);
@@ -900,8 +902,9 @@ void RyzenAIServer::handleChatCompletions(const httplib::Request& req, httplib::
                 std::cout << "[Server DEBUG] No tools provided in request" << std::endl;
             }
             
-            // Count prompt tokens; completion_tokens from timing data
-            int prompt_tokens = inference_engine_->countTokens(prompt);
+            int prompt_tokens = media.empty()
+                ? inference_engine_->countTokens(prompt)
+                : static_cast<int>(actual_prompt_tokens);
             int completion_tokens = timing.token_count;
             int total_tokens = prompt_tokens + completion_tokens;
             
