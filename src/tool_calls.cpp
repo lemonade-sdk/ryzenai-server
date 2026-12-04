@@ -113,6 +113,71 @@ std::pair<std::vector<ToolCall>, std::string> extractToolCalls(const std::string
         offset += match.position() + match.length();
     }
     
+    // Llama 3.2 tool call format: bare JSON object {"name":"...","parameters":{...}}
+    // No wrapping tags; emitted directly after the assistant header.
+    if (tool_calls.empty()) {
+        // Llama 3.2 format: bare JSON {"name":"...","parameters":{...}}
+        // [^{}]* only matches flat objects; use a wider match and let json::parse validate.
+        std::regex llama_pattern(
+            "\\{\"name\"\\s*:\\s*\"([^\"]+)\"\\s*,\\s*\"parameters\"\\s*:\\s*(\\{[\\s\\S]*?\\})\\s*\\}");
+        search_text = cleaned_text;
+        offset = 0;
+        while (std::regex_search(search_text, match, llama_pattern)) {
+            try {
+                ToolCall tool_call;
+                tool_call.name = match[1].str();
+                tool_call.arguments = json::parse(match[2].str());
+                tool_calls.push_back(tool_call);
+                size_t match_pos = offset + match.position();
+                cleaned_text.erase(match_pos, match.length());
+            } catch (const json::exception& e) {
+                std::cerr << "[WARNING] Failed to parse Llama tool call JSON: " << e.what() << std::endl;
+            }
+            search_text = match.suffix();
+            offset += match.position() + match.length();
+        }
+    }
+
+    // XML tag-style format: <tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>
+    // The Qwen parser above matches the outer <tool_call> block but json::parse fails on this format.
+    // Parameter values are kept as strings (no schema available to coerce types).
+    if (tool_calls.empty() && cleaned_text.find("<function=") != std::string::npos) {
+        std::regex fn_pattern("<tool_call>[\\s\\S]*?<function=([^>]+)>([\\s\\S]*?)</function>[\\s\\S]*?</tool_call>");
+        std::regex param_pattern("<parameter=([^>]+)>([\\s\\S]*?)</parameter>");
+        search_text = cleaned_text;
+        offset = 0;
+        while (std::regex_search(search_text, match, fn_pattern)) {
+            ToolCall tool_call;
+            tool_call.name = match[1].str();
+            // Trim whitespace from name
+            tool_call.name.erase(0, tool_call.name.find_first_not_of(" \t\n\r"));
+            tool_call.name.erase(tool_call.name.find_last_not_of(" \t\n\r") + 1);
+
+            std::string params_block = match[2].str();
+            json args = json::object();
+            std::smatch pm;
+            std::string ps = params_block;
+            while (std::regex_search(ps, pm, param_pattern)) {
+                std::string key = pm[1].str();
+                std::string val = pm[2].str();
+                // Trim
+                key.erase(0, key.find_first_not_of(" \t\n\r")); key.erase(key.find_last_not_of(" \t\n\r") + 1);
+                val.erase(0, val.find_first_not_of(" \t\n\r")); val.erase(val.find_last_not_of(" \t\n\r") + 1);
+                args[key] = val;
+                ps = pm.suffix();
+            }
+            tool_call.arguments = args;
+            if (!tool_call.name.empty()) {
+                tool_calls.push_back(tool_call);
+                std::cout << "[ToolCalls DEBUG] Parsed XML-tag tool call: " << tool_call.name << " args=" << args.dump() << std::endl;
+                size_t match_pos = offset + match.position();
+                cleaned_text.erase(match_pos, match.length());
+            }
+            search_text = match.suffix();
+            offset += match.position() + match.length();
+        }
+    }
+
     // Trim whitespace from cleaned text
     size_t start = cleaned_text.find_first_not_of(" \t\n\r");
     size_t end = cleaned_text.find_last_not_of(" \t\n\r");

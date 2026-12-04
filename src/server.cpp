@@ -3,6 +3,7 @@
 #include "ryzenai/reasoning.h"
 #include <iostream>
 #include <sstream>
+#include <stdexcept>
 #include <chrono>
 #include <iomanip>
 #include <thread>
@@ -529,19 +530,33 @@ void RyzenAIServer::handleChatCompletions(const httplib::Request& req, httplib::
             return;
         }
         
-        // Convert messages to JSON array for chat template
         json messages_array = json::array();
+        MediaInputs media;
         for (const auto& msg : chat_req.messages) {
-            messages_array.push_back({
-                {"role", msg.role},
-                {"content", msg.content}
-            });
+            if (msg.media.empty()) {
+                messages_array.push_back({{"role", msg.role}, {"content", msg.content}});
+                continue;
+            }
+            messages_array.push_back({{"role", msg.role}, {"content", msg.parts}});
+            media.images.insert(media.images.end(), msg.media.images.begin(), msg.media.images.end());
+            media.audios.insert(media.audios.end(), msg.media.audios.begin(), msg.media.audios.end());
         }
-        
+
+        if (!media.empty() && !inference_engine_->isMultimodal()) {
+            res.status = 400;
+            res.set_content(createErrorResponse(
+                "Model '" + model_id_ + "' does not accept image or audio input",
+                "invalid_request").dump(), "application/json");
+            return;
+        }
+
         // Apply the model's chat template (with tools if provided)
         std::string tools_json = chat_req.tools.empty() ? "" : chat_req.tools.dump();
-        
+
         std::cout << "[Server] Chat completion request (stream=" << chat_req.stream;
+        if (!media.empty()) {
+            std::cout << ", images=" << media.images.size() << ", audios=" << media.audios.size();
+        }
         if (!tools_json.empty()) {
             std::cout << ", with " << chat_req.tools.size() << " tools";
             std::cout << ")" << std::endl;
@@ -569,30 +584,29 @@ void RyzenAIServer::handleChatCompletions(const httplib::Request& req, httplib::
             std::string model_id = model_id_;
             bool has_tools = !chat_req.tools.empty();
             
-            // Count prompt tokens before streaming
-            int prompt_tokens = inference_engine_->countTokens(prompt);
-            
+            int prompt_tokens = media.empty() ? inference_engine_->countTokens(prompt) : 0;
+
             res.set_chunked_content_provider(
                 "text/event-stream",
-                [this, prompt, params, model_id, has_tools, prompt_tokens](size_t offset, httplib::DataSink& sink) {
+                [this, prompt, params, model_id, has_tools, prompt_tokens, media](size_t offset, httplib::DataSink& sink) mutable {
                     if (offset > 0) return false; // Only run once
                     
                     try {
-                        // Track timing for telemetry
                         auto start_time = std::chrono::high_resolution_clock::now();
                         auto first_token_time = start_time;
                         bool first_token_received = false;
                         int token_count = 0;
-                        
+                        size_t prompt_tokens_sz = static_cast<size_t>(prompt_tokens);
+
                         // Accumulate full response for tool call extraction
                         std::string full_response;
-                        
+
                         // Create reasoning parser for streaming
                         ReasoningStreamParser reasoning_parser;
-                        
+
                         // Generate and send tokens in real-time
-                        inference_engine_->streamComplete(prompt, params, 
-                            [&sink, model_id, &token_count, &full_response, &reasoning_parser, &first_token_received, &first_token_time](const std::string& token, bool is_final) -> bool {
+                        inference_engine_->streamComplete(prompt, params,
+                            [&sink, model_id, has_tools, &token_count, &full_response, &reasoning_parser, &first_token_received, &first_token_time](const std::string& token, bool is_final) -> bool {
                                 // Track time to first token
                                 if (!first_token_received && !token.empty()) {
                                     first_token_time = std::chrono::high_resolution_clock::now();
@@ -650,12 +664,13 @@ void RyzenAIServer::handleChatCompletions(const httplib::Request& req, httplib::
                                 // Send regular content chunk if present
                                 if (!content_part.empty()) {
                                     std::string escaped_content = escapeJson(content_part);
-                                    std::string finish_reason = is_final ? "\"stop\"" : "null";
-                                    std::string chunk_json = 
-                                        "{\"id\":\"chatcmpl-" + std::to_string(std::time(nullptr)) + 
-                                        "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(std::time(nullptr)) + 
-                                        ",\"model\":\"" + model_id + 
-                                        "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + escaped_content + 
+                                    // With tools, finish_reason is sent once after tool-call extraction.
+                                    std::string finish_reason = (is_final && !has_tools) ? "\"stop\"" : "null";
+                                    std::string chunk_json =
+                                        "{\"id\":\"chatcmpl-" + std::to_string(std::time(nullptr)) +
+                                        "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(std::time(nullptr)) +
+                                        ",\"model\":\"" + model_id +
+                                        "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + escaped_content +
                                         "\"},\"finish_reason\":" + finish_reason + "}]}";
                                     
                                     std::string chunk_str = "data: " + chunk_json + "\n\n";
@@ -691,8 +706,8 @@ void RyzenAIServer::handleChatCompletions(const httplib::Request& req, httplib::
                                             "{\"id\":\"chatcmpl-" + std::to_string(std::time(nullptr)) + 
                                             "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(std::time(nullptr)) + 
                                             ",\"model\":\"" + model_id + 
-                                            "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + escaped_content + 
-                                            "\"},\"finish_reason\":\"stop\"}]}";
+                                            "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + escaped_content +
+                                            "\"},\"finish_reason\":" + std::string(has_tools ? "null" : "\"stop\"") + "}]}";
                                         
                                         std::string chunk_str = "data: " + chunk_json + "\n\n";
                                         if (!sink.write(chunk_str.c_str(), chunk_str.size())) {
@@ -703,13 +718,16 @@ void RyzenAIServer::handleChatCompletions(const httplib::Request& req, httplib::
                                 
                                 token_count++;
                                 return true; // Continue generation
-                            }
+                            },
+                            media,
+                            media.empty() ? nullptr : &prompt_tokens_sz
                         );
-                        
+                        if (!media.empty()) prompt_tokens = static_cast<int>(prompt_tokens_sz);
+
                         // After generation completes, do a final flush to catch any remaining buffered content
                         // This handles the case where the last few tokens didn't trigger processing due to buffer size
                         auto [final_reasoning, final_content] = reasoning_parser.flush();
-                        
+
                         // Helper function to escape JSON strings (reused from above)
                         auto escapeJson = [](const std::string& str) -> std::string {
                             std::string escaped = str;
@@ -757,22 +775,23 @@ void RyzenAIServer::handleChatCompletions(const httplib::Request& req, httplib::
                                 "{\"id\":\"chatcmpl-" + std::to_string(std::time(nullptr)) + 
                                 "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(std::time(nullptr)) + 
                                 ",\"model\":\"" + model_id + 
-                                "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + escaped_content + 
-                                "\"},\"finish_reason\":\"stop\"}]}";
+                                "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + escaped_content +
+                                "\"},\"finish_reason\":" + std::string(has_tools ? "null" : "\"stop\"") + "}]}";
                             
                             std::string chunk_str = "data: " + chunk_json + "\n\n";
                             sink.write(chunk_str.c_str(), chunk_str.size());
                         }
                         
                         // Extract and send tool calls if tools were provided
+                        bool stream_has_tool_calls = false;
                         if (has_tools) {
                             auto [extracted_tool_calls, cleaned_text] = extractToolCalls(full_response);
                             if (!extracted_tool_calls.empty()) {
+                                stream_has_tool_calls = true;
                                 std::cout << "[Server] Extracted " << extracted_tool_calls.size() << " tool call(s) from stream" << std::endl;
-                                
-                                // Send tool calls as delta chunks
-                                for (const auto& tool_call : extracted_tool_calls) {
-                                    // Escape arguments for JSON
+
+                                for (size_t tc_idx = 0; tc_idx < extracted_tool_calls.size(); ++tc_idx) {
+                                    const auto& tool_call = extracted_tool_calls[tc_idx];
                                     std::string tool_call_args = tool_call.arguments.dump();
                                     std::string escaped_args = tool_call_args;
                                     size_t pos = 0;
@@ -785,14 +804,14 @@ void RyzenAIServer::handleChatCompletions(const httplib::Request& req, httplib::
                                         escaped_args.replace(pos, 1, "\\\"");
                                         pos += 2;
                                     }
-                                    
-                                    std::string tool_call_chunk = 
-                                        "data: {\"id\":\"chatcmpl-" + std::to_string(std::time(nullptr)) + 
-                                        "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(std::time(nullptr)) + 
-                                        ",\"model\":\"" + model_id + 
-                                        "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"-\",\"type\":\"function\",\"function\":{\"name\":\"" + tool_call.name + 
-                                        "\",\"arguments\":\"" + escaped_args + "\"}}]},\"finish_reason\":null}]}\n\n";
-                                    
+                                    bool is_last = (tc_idx == extracted_tool_calls.size() - 1);
+                                    std::string finish = is_last ? "\"tool_calls\"" : "null";
+                                    std::string tool_call_chunk =
+                                        "data: {\"id\":\"chatcmpl-" + std::to_string(std::time(nullptr)) +
+                                        "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(std::time(nullptr)) +
+                                        ",\"model\":\"" + model_id +
+                                        "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"-\",\"type\":\"function\",\"function\":{\"name\":\"" + tool_call.name +
+                                        "\",\"arguments\":\"" + escaped_args + "\"}}]},\"finish_reason\":" + finish + "}]}\n\n";
                                     sink.write(tool_call_chunk.c_str(), tool_call_chunk.size());
                                 }
                             }
@@ -807,11 +826,14 @@ void RyzenAIServer::handleChatCompletions(const httplib::Request& req, httplib::
                         double tokens_per_second = (token_count > 0 && total_seconds > 0) ? (token_count / total_seconds) : 0.0;
                         
                         // Send final chunk with usage data (for telemetry parsing)
-                        std::string usage_chunk = 
-                            "data: {\"id\":\"chatcmpl-" + std::to_string(std::time(nullptr)) + 
-                            "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(std::time(nullptr)) + 
-                            ",\"model\":\"" + model_id + 
-                            "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]," +
+                        // Requests without tools keep the original null here (stop was sent on content).
+                        std::string stream_finish = stream_has_tool_calls ? "\"tool_calls\""
+                                                  : has_tools ? "\"stop\"" : "null";
+                        std::string usage_chunk =
+                            "data: {\"id\":\"chatcmpl-" + std::to_string(std::time(nullptr)) +
+                            "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(std::time(nullptr)) +
+                            ",\"model\":\"" + model_id +
+                            "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":" + stream_finish + "}]," +
                             "\"usage\":{" +
                                 "\"prompt_tokens\":" + std::to_string(prompt_tokens) + "," +
                                 "\"completion_tokens\":" + std::to_string(token_count) + "," +
@@ -848,8 +870,10 @@ void RyzenAIServer::handleChatCompletions(const httplib::Request& req, httplib::
             );
             
             CompletionTimingData timing;
-            std::string output = inference_engine_->complete(prompt, params, &timing);
-            
+            size_t actual_prompt_tokens = 0;
+            std::string output = inference_engine_->complete(prompt, params, &timing, media,
+                                                             media.empty() ? nullptr : &actual_prompt_tokens);
+
             // Parse reasoning content from output
             auto reasoning_result = parseReasoningContent(output);
             std::string content = reasoning_result.regular_content;
@@ -881,8 +905,9 @@ void RyzenAIServer::handleChatCompletions(const httplib::Request& req, httplib::
                 std::cout << "[Server DEBUG] No tools provided in request" << std::endl;
             }
             
-            // Count prompt tokens; completion_tokens from timing data
-            int prompt_tokens = inference_engine_->countTokens(prompt);
+            int prompt_tokens = media.empty()
+                ? inference_engine_->countTokens(prompt)
+                : static_cast<int>(actual_prompt_tokens);
             int completion_tokens = timing.token_count;
             int total_tokens = prompt_tokens + completion_tokens;
             
@@ -909,7 +934,7 @@ void RyzenAIServer::handleChatCompletions(const httplib::Request& req, httplib::
                 {"choices", {{
                     {"index", 0},
                     {"message", message},
-                    {"finish_reason", "stop"}
+                    {"finish_reason", tool_calls_json.is_null() ? "stop" : "tool_calls"}
                 }}},
                 {"usage", {
                     {"prompt_tokens", prompt_tokens},
@@ -924,12 +949,15 @@ void RyzenAIServer::handleChatCompletions(const httplib::Request& req, httplib::
             std::cout << "[Server] [OK] Chat completion generated (" << timing.total_time_ms << "ms)" << std::endl;
             res.set_content(response.dump(), "application/json");
         }
-        
+
     } catch (const json::exception& e) {
         res.status = 400;
-        res.set_content(createErrorResponse("Invalid JSON: " + std::string(e.what()), 
-                                          "parse_error").dump(), 
+        res.set_content(createErrorResponse("Invalid JSON: " + std::string(e.what()),
+                                          "parse_error").dump(),
                        "application/json");
+    } catch (const std::invalid_argument& e) {
+        res.status = 400;
+        res.set_content(createErrorResponse(e.what(), "invalid_request").dump(), "application/json");
     } catch (const std::exception& e) {
         res.status = 500;
         res.set_content(createErrorResponse(e.what(), "internal_error").dump(), 
