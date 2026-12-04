@@ -138,24 +138,29 @@ std::pair<std::vector<ToolCall>, std::string> extractToolCalls(const std::string
         }
     }
 
-    // XML tag-style format emitted by some NPU models:
-    // <tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>
-    if (tool_calls.empty()) {
+    // XML tag-style format: <tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>
+    // The Qwen parser above matches the outer <tool_call> block but json::parse fails on this format.
+    // Parameter values are kept as strings (no schema available to coerce types).
+    if (tool_calls.empty() && cleaned_text.find("<function=") != std::string::npos) {
         std::regex fn_pattern("<tool_call>[\\s\\S]*?<function=([^>]+)>([\\s\\S]*?)</function>[\\s\\S]*?</tool_call>");
         std::regex param_pattern("<parameter=([^>]+)>([\\s\\S]*?)</parameter>");
-        search_text = text;
+        search_text = cleaned_text;
         offset = 0;
         while (std::regex_search(search_text, match, fn_pattern)) {
             ToolCall tool_call;
             tool_call.name = match[1].str();
+            // Trim whitespace from name
             tool_call.name.erase(0, tool_call.name.find_first_not_of(" \t\n\r"));
             tool_call.name.erase(tool_call.name.find_last_not_of(" \t\n\r") + 1);
+
             std::string params_block = match[2].str();
             json args = json::object();
             std::smatch pm;
             std::string ps = params_block;
             while (std::regex_search(ps, pm, param_pattern)) {
-                std::string key = pm[1].str(), val = pm[2].str();
+                std::string key = pm[1].str();
+                std::string val = pm[2].str();
+                // Trim
                 key.erase(0, key.find_first_not_of(" \t\n\r")); key.erase(key.find_last_not_of(" \t\n\r") + 1);
                 val.erase(0, val.find_first_not_of(" \t\n\r")); val.erase(val.find_last_not_of(" \t\n\r") + 1);
                 args[key] = val;
