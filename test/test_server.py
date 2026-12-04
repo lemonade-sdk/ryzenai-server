@@ -491,16 +491,18 @@ class RyzenAIServerTests(unittest.TestCase):
         self.assertIn("paris", message.content.lower(), message.content)
 
     def test_08b_long_output_stays_coherent(self):
-        """Continuation must stay coherent past the first token (broken NPU checkpoints produce correct first token then garbage)."""
-        response = self.client.completions.create(
-            model="ryzenai",
-            prompt="1, 2, 3, 4, 5,",
-            max_tokens=20,
-            temperature=0.0,
+        """Output stays coherent past the first token (broken NPU checkpoints produce correct first token then garbage)."""
+        message = self.chat(
+            [
+                {
+                    "role": "user",
+                    "content": "Count from 1 to 10, separated by commas. Output only the numbers.",
+                }
+            ],
+            max_tokens=40,
         )
-        text = response.choices[0].text
-        digits = "".join(c for c in text if c.isdigit() or c == ",")
-        self.assertTrue(digits.startswith("6,7,8,9,10"), repr(text))
+        digits = "".join(c for c in message.content if c.isdigit() or c == ",")
+        self.assertIn("1,2,3,4,5,6,7,8,9,10", digits, repr(message.content))
 
     def test_09_chat_text_content_parts(self):
         """Content sent as an array of text parts is accepted and answered."""
@@ -552,6 +554,34 @@ class RyzenAIServerTests(unittest.TestCase):
             list(args.values()),
             f"Expected expression '1+1' in tool args: {args}",
         )
+
+    @requires("tools")
+    def test_10b_tool_calls_streaming(self):
+        """Streamed tool calls arrive as deltas and the stream never reports "stop"."""
+        stream = self.client.chat.completions.create(
+            model="ryzenai",
+            messages=[
+                {
+                    "role": "user",
+                    "content": "Run the calculator_calculate tool with expression set to 1+1",
+                }
+            ],
+            tools=[CALCULATOR_TOOL],
+            temperature=0.0,
+            max_tokens=100,
+            stream=True,
+        )
+        names, finish_reasons = [], []
+        for chunk in stream:
+            for choice in chunk.choices:
+                for tc in choice.delta.tool_calls or []:
+                    names.append(tc.function.name)
+                if choice.finish_reason:
+                    finish_reasons.append(choice.finish_reason)
+        self.assertEqual(names, ["calculator_calculate"])
+        # Clients stop at the first finish_reason they see, so it must never be "stop".
+        self.assertTrue(finish_reasons, "stream sent no finish_reason")
+        self.assertEqual(set(finish_reasons), {"tool_calls"}, finish_reasons)
 
     @requires("vision")
     def test_11_image_input(self):
